@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e111f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Prevodilac</title>
+<style>
+  :root {
+    --bg: #f2f3f8; --fg: #151a2e; --muted: #5d6480; --accent: #c4313a; --accent-fg: #fff; --ring: rgba(196, 49, 58, 0.28);
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #0e111f; --fg: #eceef7; --muted: #9ba2bd; --accent: #ff6a70; --accent-fg: #1a0b0c; --ring: rgba(255, 106, 112, 0.3); color-scheme: dark; }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg); color: var(--fg);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-bottom: max(28px, env(safe-area-inset-bottom, 0px));
+    padding-left: max(20px, env(safe-area-inset-left, 0px));
+    padding-right: max(20px, env(safe-area-inset-right, 0px));
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+    overscroll-behavior: none;
+  }
+  .out { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; justify-content: flex-end; gap: 14px; padding-block: 24px; text-align: center; }
+  .ru { margin: 0; color: var(--muted); font-size: 1.05rem; line-height: 1.4; overflow-wrap: anywhere; }
+  .sr { margin: 0; font-weight: 700; letter-spacing: -0.01em; line-height: 1.25; font-size: clamp(1.7rem, 7vw, 2.8rem); overflow-wrap: anywhere; text-wrap: balance; -webkit-user-select: text; user-select: text; }
+  .sr.hint { color: var(--muted); font-weight: 500; font-size: 1.15rem; }
+  .sr.err { color: var(--accent); font-size: 1.2rem; font-weight: 600; }
+  .mic {
+    flex: none; align-self: center; width: 116px; height: 116px; border-radius: 50%; border: 0; padding: 0;
+    background: var(--accent); color: var(--accent-fg); display: grid; place-items: center; cursor: pointer;
+    touch-action: none; -webkit-tap-highlight-color: transparent; outline-offset: 6px;
+    transition: transform 0.12s ease;
+  }
+  .mic svg { width: 46px; height: 46px; pointer-events: none; }
+  .mic[data-on="true"] { transform: scale(1.1); animation: pulse 1.4s ease-out infinite; }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 var(--ring); } 100% { box-shadow: 0 0 0 30px transparent; } }
+  @media (prefers-reduced-motion: reduce) { .mic[data-on="true"] { animation: none; box-shadow: 0 0 0 10px var(--ring); } }
+</style>
+</head>
+<body>
+  <main class="out" id="out" aria-live="polite">
+    <p class="ru" id="ru" hidden></p>
+    <p class="sr hint" id="sr" lang="ru">Держите кнопку и говорите по-русски. Отпустите, чтобы получить перевод.</p>
+  </main>
+  <button class="mic" id="mic" aria-label="Удерживайте и говорите по-русски" data-on="false">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+  </button>
+
+<script>
+(() => {
+  const ruEl = document.getElementById("ru");
+  const srEl = document.getElementById("sr");
+  const mic = document.getElementById("mic");
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  // ---------- show ----------
+  function showRu(t) { ruEl.hidden = !t; ruEl.textContent = t || ""; }
+  function showSr(t, kind) {
+    srEl.className = "sr" + (kind ? " " + kind : "");
+    srEl.lang = kind === "hint" || kind === "err" ? "ru" : "sr-Latn";
+    srEl.textContent = t;
+  }
+
+  // ---------- Cyrillic -> Latin (Serbian) ----------
+  const MAP = { а:"a", б:"b", в:"v", г:"g", д:"d", ђ:"đ", е:"e", ж:"ž", з:"z", и:"i", ј:"j", к:"k", л:"l", љ:"lj", м:"m", н:"n", њ:"nj", о:"o", п:"p", р:"r", с:"s", т:"t", ћ:"ć", у:"u", ф:"f", х:"h", ц:"c", ч:"č", џ:"dž", ш:"š" };
+  function toLatin(s) {
+    return Array.from(s).map((ch) => {
+      const low = ch.toLowerCase();
+      if (!(low in MAP)) return ch;
+      const out = MAP[low];
+      return ch === low ? out : out[0].toUpperCase() + out.slice(1);
+    }).join("");
+  }
+  const decodeEntities = (s) => { const t = document.createElement("textarea"); t.innerHTML = s; return t.value; };
+
+  // ---------- translation: on-device Chrome, then web services ----------
+  let deviceTranslator = null;
+  async function viaDevice(text) {
+    if (!("Translator" in self)) throw new Error("no device translator");
+    if (!deviceTranslator) {
+      const opts = { sourceLanguage: "ru", targetLanguage: "sr" };
+      if ((await Translator.availability(opts)) === "unavailable") throw new Error("pair unavailable");
+      deviceTranslator = await Translator.create(opts);
+    }
+    return deviceTranslator.translate(text);
+  }
+  async function viaGoogle(text) {
+    const r = await fetch("https://translate.googleapis.com/translate_a/single?client=gtx&sl=ru&tl=sr&dt=t&q=" + encodeURIComponent(text));
+    if (!r.ok) throw new Error("google " + r.status);
+    const j = await r.json();
+    const out = (j[0] || []).map((p) => p[0]).join("");
+    if (!out) throw new Error("empty");
+    return out;
+  }
+  async function viaMyMemory(text) {
+    const r = await fetch("https://api.mymemory.translated.net/get?langpair=ru|sr&q=" + encodeURIComponent(text));
+    if (!r.ok) throw new Error("mymemory " + r.status);
+    const j = await r.json();
+    const out = j && j.responseData && j.responseData.translatedText;
+    if (!out || Number(j.responseStatus) !== 200 || /MYMEMORY WARNING/i.test(out)) throw new Error("mymemory refused");
+    return decodeEntities(out);
+  }
+  async function translate(text) {
+    for (const fn of [viaDevice, viaGoogle, viaMyMemory]) {
+      try {
+        const out = (await fn(text) || "").trim();
+        if (out) return toLatin(out);
+      } catch (e) { /* try next */ }
+    }
+    throw new Error("all failed");
+  }
+
+  // ---------- hold to talk ----------
+  const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
+  let rec = null, holding = false, finished = true, heard = "", failure = "", job = 0, stopTimer = null;
+
+  function begin() {
+    if (holding) return;
+    if (!Recognition) { showRu(""); showSr("Этот браузер не умеет распознавать речь. Откройте страницу в Chrome или Safari.", "err"); return; }
+    clearTimeout(stopTimer);
+    holding = true; finished = false; heard = ""; failure = "";
+    job++;
+    mic.dataset.on = "true";
+    showRu(""); showSr("Слушаю…", "hint");
+    const r = new Recognition();
+    rec = r;
+    r.lang = "ru-RU";
+    r.interimResults = true;
+    r.continuous = !IOS;
+    r.onresult = (ev) => {
+      if (r !== rec) return;
+      let t = "";
+      for (let i = 0; i < ev.results.length; i++) t += ev.results[i][0].transcript + " ";
+      heard = t.trim();
+      if (holding) showRu(heard);
+    };
+    r.onerror = (ev) => { if (r === rec) failure = ev.error || "error"; };
+    r.onend = () => { if (r === rec) finish(); };
+    try { r.start(); } catch (e) { failure = "start"; finish(); }
+  }
+
+  function end() {
+    if (!holding) return;
+    holding = false;
+    mic.dataset.on = "false";
+    showSr("Обрабатываю…", "hint");
+    try { rec.stop(); } catch (e) {}
+    // Some browsers never fire "end" after stop(); do not hang.
+    stopTimer = setTimeout(() => { try { rec.abort(); } catch (e) {} finish(); }, 2500);
+  }
+
+  async function finish() {
+    if (finished) return;
+    finished = true;
+    clearTimeout(stopTimer);
+    holding = false;
+    mic.dataset.on = "false";
+    const mine = job;
+    const text = heard.trim();
+    if (failure === "not-allowed" || failure === "service-not-allowed") {
+      showRu(""); showSr("Нет доступа к микрофону. Разрешите его в настройках браузера для этой страницы.", "err"); return;
+    }
+    if (failure === "network") {
+      showRu(""); showSr("Для распознавания речи нужен интернет.", "err"); return;
+    }
+    if (failure === "audio-capture") {
+      showRu(""); showSr("Микрофон не найден.", "err"); return;
+    }
+    if (failure === "language-not-supported") {
+      showRu(""); showSr("Это устройство не распознаёт русскую речь.", "err"); return;
+    }
+    if (!text) {
+      showRu("");
+      if (failure && failure !== "no-speech" && failure !== "aborted") showSr("Ошибка распознавания: " + failure, "err");
+      else showSr("Не расслышал. Держите кнопку и говорите.", "hint");
+      return;
+    }
+    showRu(text); showSr("Перевожу…", "hint");
+    try {
+      const out = await translate(text);
+      if (mine === job) showSr(out);
+    } catch (e) {
+      if (mine === job) showSr("Не удалось перевести. Проверьте интернет и попробуйте ещё раз.", "err");
+    }
+  }
+
+  mic.addEventListener("pointerdown", (e) => { e.preventDefault(); try { mic.setPointerCapture(e.pointerId); } catch (x) {} begin(); });
+  mic.addEventListener("pointerup", end);
+  mic.addEventListener("pointercancel", end);
+  mic.addEventListener("lostpointercapture", end);
+  mic.addEventListener("contextmenu", (e) => e.preventDefault());
+  mic.addEventListener("keydown", (e) => { if ((e.key === " " || e.key === "Enter") && !e.repeat) { e.preventDefault(); begin(); } });
+  mic.addEventListener("keyup", (e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); end(); } });
+  window.addEventListener("blur", end);
+})();
+</script>
+</body>
+</html>
